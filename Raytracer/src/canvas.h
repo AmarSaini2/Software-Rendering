@@ -48,10 +48,10 @@ public:
     std::vector<Color> pixels;
 
     Canvas(int w, int h);
-    void PutPixel(int cx, int cy, const Color& color);
-    Color GetPixel(int x, int y) const;
+    void putPixel(int cx, int cy, const Color& color);
+    Color getPixel(int x, int y) const;
 
 private:
     //converts centered to actual array index
-    inline bool ConvertCoord(int cx, int cy, int& sx, int& sy) const;
+    inline bool convertCoord(int cx, int cy, int& sx, int& sy) const;
 };

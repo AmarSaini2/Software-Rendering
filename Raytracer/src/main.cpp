@@ -1,7 +1,6 @@
 #include "main.h"
 
 
-
 //Ray-sphere intersection. returns t1, t2. returns inf,inf if no interations
 std::pair<float,float> intersectRaySphere(const Vec3 &O, const Vec3 &D, const Sphere &s){
     Vec3 CO = O - s.center;
@@ -23,7 +22,7 @@ std::pair<float,float> intersectRaySphere(const Vec3 &O, const Vec3 &D, const Sp
 }
 
 //trace a ray O + t D between t_min and t_max. return color of closest sphere or bg
-Color traceRay(const Vec3 &O, const Vec3 &D, float t_min, float t_max, Scene& scene, int recursion_depth){
+Color traceRay(const Vec3 &O, const Vec3 &D, float t_min, float t_max, const Scene& scene, int recursion_depth){
         auto [closest_sphere, closest_t] = closest_Intersect(O, D, t_min, t_max, scene);
         if(!closest_sphere){
             return scene.background_color;
@@ -42,7 +41,7 @@ Color traceRay(const Vec3 &O, const Vec3 &D, float t_min, float t_max, Scene& sc
 
         //compute reflected color
         Vec3 R = reflectRay(D * -1, N);
-        Color reflected_color = traceRay(P, R, 0.001, std::numeric_limits<float>::infinity(), scene, recursion_depth--);
+        Color reflected_color = traceRay(P, R, 0.001, std::numeric_limits<float>::infinity(), scene, recursion_depth - 1);
         return local_color * (1 - reflectivity) + reflected_color * reflectivity;
 }
 
@@ -111,6 +110,80 @@ Vec3 reflectRay(Vec3 R, Vec3 N){
     return N * N.dot(R) * 2 - R;
 }
 
+CursorState captureCursor(bool relativeMode = false, bool showCursor = true) {
+    CursorState state{};
+
+    //Set relative mouse mode, locking cursor to window
+    SDL_SetRelativeMouseMode(relativeMode ? SDL_TRUE : SDL_FALSE);
+
+    //show or hide cursor
+    SDL_ShowCursor(showCursor ? SDL_ENABLE : SDL_DISABLE);
+
+    if (relativeMode) {
+        //relative mode -> motion deltas
+        state.buttons = SDL_GetRelativeMouseState(&state.dx, &state.dy);
+        state.x, state.y = 0;
+    }else {
+        //absolute mode -> screen position
+        state.buttons = SDL_GetMouseState(&state.x, &state.y);
+        state.dx, state.dy = 0;
+    }
+
+    return state;
+}
+
+void renderSceneChunk(Canvas& canvas, const Scene& scene, Camera& camera, int startRow, int endRow, int Cw, int Ch, float Vw, float Vh, float d) {
+    for (int py = startRow; py < endRow; py++) {
+        for (int px = 0; px < Cw; px++) {
+
+            float cx = (px - Cw / 2.0f);
+            float cy = (Ch / 2.0f - py - 1);
+
+            float Vx = cx * (Vw / Cw);
+            float Vy = cy * (Vh / Ch);
+
+            //compute ray direction in world space
+            Vec3 D = (camera.forward() * d + camera.right() * Vx + camera.up() * Vy).normalized();
+
+            Color color = traceRay(
+                camera.position,
+                D,
+                1.0f,
+                std::numeric_limits<float>::infinity(),
+                scene,
+                3
+            );
+
+            canvas.putPixel(px, py, color);
+        }
+    }
+}
+
+void renderScene(Canvas& canvas, const Scene& scene, Camera& camera, int Cw, int Ch, float Vw, float Vh, float d) {
+    const int num_threads = std::thread::hardware_concurrency();//get num of threads
+    std::vector<std::thread> threads;
+
+    int chunkHeight = Ch / num_threads;//divide canvas into chunks
+    int remainingRows = Ch % num_threads;//handle remainder rows
+
+    int startRow = 0;
+    for (int i = 0; i < num_threads; i++) {
+        int endRow = startRow + chunkHeight;
+        if (i == num_threads - 1) {
+            endRow += remainingRows; //last thread handles remainder
+        }
+
+        threads.emplace_back([&, startRow, endRow]() {
+            renderSceneChunk(canvas, scene, camera, startRow, endRow, Cw, Ch, Vw, Vh, d);
+            });
+        startRow = endRow;
+    }
+
+    for (auto& thread : threads) {
+        thread.join();//wait for all threads to finish
+    }
+
+}
 
 int main(){
     const int Cw = 1280;
@@ -123,7 +196,11 @@ int main(){
     const float Vh = 1.0f;
     const float Vw = aspect;
 
-    Vec3 O(0.0f, 0.0f, 0.0f); //cam origin
+    //camera instantiation
+    Camera camera;
+    camera.position = Vec3(0.0f, 0.0f, 0.0f);
+    camera.yaw = 0.0f;
+    camera.pitch = 0.0f;
 
     auto scene = std::make_unique<Scene>();
     scene->background_color = {255, 0, 0, 0};
@@ -139,25 +216,6 @@ int main(){
     scene->lights.push_back({LightType::Directional, 0.25f, Vec3(0, 0, 0), Vec3(-1, 0, -1)});
     //scene->lights.push_back({LightType::Point, 1.0f, Vec3(0,10,-5), Vec3(0,0,0)});
 
-
-    //for each pixel loop
-    for (int px = 0; px < Cw; px++) {
-        for (int py = 0; py < Ch; py++) {
-
-            float cx = (px - Cw/2.0f);
-            float cy = (Ch/2.0f - py - 1);   // flip Y so +Y is up
-
-            float Vx = cx * (Vw / Cw);
-            float Vy = cy * (Vh / Ch);
-
-            Vec3 D(Vx, Vy, d);
-            D = D.normalized();
-
-            Color color = traceRay(O, D, 1.0f, std::numeric_limits<float>::infinity(), *scene, 3);
-
-            canvas.PutPixel(px, py, color);
-        }
-    }
 
     // -------- SDL WINDOW SETUP --------
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
@@ -203,43 +261,87 @@ int main(){
         return 1;
     }
 
-    // -------- COPY CANVAS PIXELS TO TEXTURE --------
-    void* pixels;
+    //Event Loop
     int pitch;
-    SDL_LockTexture(texture, nullptr, &pixels, &pitch);
-
-    uint8_t* dst = (uint8_t*)pixels;
-    for (int y = 0; y < Ch; ++y) {
-        for (int x = 0; x < Cw; ++x) {
-            Color c = canvas.GetPixel(x, y);
-            int idx = y * pitch + x * 3; // 3 bytes per pixel (RGB24)
-            dst[idx + 0] = c.r;
-            dst[idx + 1] = c.g;
-            dst[idx + 2] = c.b;
-        }
-    }
-
-    SDL_UnlockTexture(texture);
-
-    // -------- DRAW TO WINDOW --------
-    SDL_RenderClear(renderer);
-    SDL_RenderCopy(renderer, texture, nullptr, nullptr);
-    SDL_RenderPresent(renderer);
-
-    std::cout << "Rendered. Close the window to exit.\n";
-
-    // -------- EVENT LOOP --------
-    SDL_Event e;
+    void* pixels;
+    const float mouseSensitivity = 0.002f;
+    bool needsRedraw = true;
+    bool cursorLocked = false;
     bool running = true;
+    SDL_Event e;
+    
     while (running) {
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_QUIT)
                 running = false;
+
+            //check for button press and handle accordingly
+            if (e.type == SDL_KEYDOWN) {
+                switch (e.key.keysym.sym) {
+                    case(SDLK_SPACE)://space bar to lock cursor into the window
+                        cursorLocked = !cursorLocked;
+                        break;
+
+                    case(SDLK_LEFT):
+                    case(SDLK_a):
+                        camera.moveLeft();
+                        break;
+                    
+                    case(SDLK_RIGHT):
+                    case(SDLK_d):
+                        camera.moveRight();
+                        break;
+
+                    case(SDLK_UP):
+                    case(SDLK_w):
+                        camera.moveForward();
+                        break;
+
+                    case(SDLK_DOWN):
+                    case(SDLK_s):
+                        camera.moveBackward();
+                }
+                needsRedraw = true;
+            }
         }
-        SDL_Delay(10);
+
+        //capture cursor state
+        CursorState cursor = captureCursor(cursorLocked, !cursorLocked);
+
+        if (cursorLocked) {
+            camera.yaw -= cursor.dx * mouseSensitivity;
+            camera.pitch -= cursor.dy * mouseSensitivity;
+            needsRedraw = true;
+        }
+
+        if (needsRedraw) {
+            renderScene(canvas, *scene, camera, Cw, Ch, Vw, Vh, d);
+
+            //update texture
+            SDL_LockTexture(texture, nullptr, &pixels, &pitch);
+            uint8_t* dst = (uint8_t*)pixels;
+
+            for (int y = 0; y < Ch; y++) {
+                for (int x = 0; x < Cw; x++) {
+                    Color c = canvas.getPixel(x, y);
+                    int idx = y * pitch + x * 3;
+                    dst[idx + 0] = c.r;
+                    dst[idx + 1] = c.g;
+                    dst[idx + 2] = c.b;
+                }
+            }
+
+            SDL_UnlockTexture(texture);
+
+            SDL_RenderClear(renderer);
+            SDL_RenderCopy(renderer, texture, nullptr, nullptr);
+            SDL_RenderPresent(renderer);
+
+            needsRedraw = false;
+        }
     }
 
-    // -------- CLEANUP --------
+    //SDL cleanup
     SDL_DestroyTexture(texture);
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
